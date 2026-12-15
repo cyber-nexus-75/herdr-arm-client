@@ -7,6 +7,12 @@
 # only if none is there yet; the app keeps it current after that. Running it
 # again updates the app (an open one keeps running until it quits). No admin
 # needed. HERDR_RELEASES_URL points elsewhere (tests).
+#
+# The host's architecture is mapped to a release target rather than gated on:
+# ARM64 gets windows-aarch64, AMD64 keeps windows-x86_64. HERDR_APP_ARCHIVE
+# names a locally built .tar.gz to install instead of downloading one (same
+# layout as a release archive: herdr-app/herdr-app.exe), which is how an
+# architecture with no published build yet installs at all.
 
 # Its own scope: under `irm | iex` it would otherwise set the caller's variables.
 & {
@@ -16,12 +22,28 @@ $ProgressPreference = "SilentlyContinue"
 # throw, not exit: under `irm | iex`, exit would close the person's window.
 function Fail($why) { throw "herdr: $why" }
 
+# Host architecture to release target, as a lookup rather than a gate: an Arm
+# machine gets the Arm build, an x64 machine keeps the x64 one, and anything
+# else fails with the message it always did. PROCESSOR_ARCHITEW6432 is read
+# first on purpose: an x64-emulated shell on an Arm host still reports ARM64,
+# which is the build that machine actually wants.
+function Get-HerdrReleaseTarget($HostArch) {
+    switch ($HostArch) {
+        "ARM64" { return "windows-aarch64" }
+        "AMD64" { return "windows-x86_64" }
+        default { Fail "no build for $HostArch Windows yet" }
+    }
+}
+
 $releases = if ($env:HERDR_RELEASES_URL) { $env:HERDR_RELEASES_URL.TrimEnd("/") } else { "https://releases.herdr.dev" }
 $dir = Join-Path $env:LOCALAPPDATA "Programs\herdr-app"
 $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-if ($arch -ne "AMD64") { Fail "no build for $arch Windows yet (x64 only)" }
-$target = "windows-x86_64"
-# Windows' own tar: Git Bash's, often first on PATH, takes C:\ for a remote host.
+$target = Get-HerdrReleaseTarget $arch
+# A locally built archive, for a machine whose target no release carries yet.
+# An environment variable rather than a parameter because the documented
+# one-liner is `irm | iex`, which cannot pass arguments.
+$localArchive = $env:HERDR_APP_ARCHIVE
+# Windows' own tar: Git Bash's, often first on PATH, takes C:\\ for a remote host.
 $tar = Join-Path $env:SystemRoot "System32\tar.exe"
 if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue) -or -not (Test-Path $tar)) {
     Fail "needs curl.exe and tar.exe (Windows 10 1803 or newer)"
@@ -30,27 +52,35 @@ if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue) -or -not (Test-Pat
 $tmp = Join-Path ([IO.Path]::GetTempPath()) "herdr-install-$PID"
 New-Item -ItemType Directory -Force $tmp | Out-Null
 try {
-    curl.exe -fsSL "$releases/app/latest.json" -o "$tmp\latest.json"
-    if ($LASTEXITCODE) { Fail "cannot reach $releases" }
-    $m = Get-Content -Raw "$tmp\latest.json" | ConvertFrom-Json
-    $t = $m.targets.$target
-    if (-not $t.url -or -not $t.sha256) { Fail "no build for $target yet" }
+    if ($localArchive) {
+        if (-not (Test-Path -LiteralPath $localArchive)) { Fail "no archive at $localArchive" }
+        $version = "local build"
+        Write-Host "Installing Herdr ($version) for $target from $localArchive..."
+        Copy-Item -LiteralPath $localArchive "$tmp\app.tar.gz"
+    } else {
+        curl.exe -fsSL "$releases/app/latest.json" -o "$tmp\latest.json"
+        if ($LASTEXITCODE) { Fail "cannot reach $releases" }
+        $m = Get-Content -Raw "$tmp\latest.json" | ConvertFrom-Json
+        $t = $m.targets.$target
+        if (-not $t.url -or -not $t.sha256) { Fail "no build for $target yet" }
+        $version = $m.version
 
-    # Tells the release server's download counter a new install from a
-    # reinstall; the file is the same either way. Only plain URLs on the
-    # release server in use are marked: one with a query or fragment (a
-    # mirror's signed URL) is fetched exactly as the manifest gives it.
-    $src = if (Test-Path $dir) { "reinstall" } else { "install" }
-    $plain = $t.url.StartsWith("$releases/", [StringComparison]::Ordinal) -and $t.url.IndexOfAny([char[]]"?#") -lt 0
-    $download = if ($plain) { "$($t.url)?src=$src" } else { $t.url }
+        # Tells the release server's download counter a new install from a
+        # reinstall; the file is the same either way. Only plain URLs on the
+        # release server in use are marked: one with a query or fragment (a
+        # mirror's signed URL) is fetched exactly as the manifest gives it.
+        $src = if (Test-Path $dir) { "reinstall" } else { "install" }
+        $plain = $t.url.StartsWith("$releases/", [StringComparison]::Ordinal) -and $t.url.IndexOfAny([char[]]"?;#") -lt 0
+        $download = if ($plain) { "$($t.url)?src=$src" } else { $t.url }
 
-    Write-Host "Installing Herdr $($m.version) for $target..."
-    curl.exe -fsSL $download -o "$tmp\app.tar.gz"
-    if ($LASTEXITCODE) { Fail "download failed: $($t.url)" }
-    # .NET, not Get-FileHash: that one fails when PowerShell 7 starts 5.1.
-    $stream = [IO.File]::OpenRead("$tmp\app.tar.gz")
-    try { $got = -join ([Security.Cryptography.SHA256]::Create().ComputeHash($stream) | ForEach-Object { $_.ToString("x2") }) } finally { $stream.Close() }
-    if ($got -ne $t.sha256) { Fail "the download is damaged (checksum mismatch); try again" }
+        Write-Host "Installing Herdr $version for $target..."
+        curl.exe -fsSL $download -o "$tmp\app.tar.gz"
+        if ($LASTEXITCODE) { Fail "download failed: $($t.url)" }
+        # .NET, not Get-FileHash: that one fails when PowerShell 7 starts 5.1.
+        $stream = [IO.File]::OpenRead("$tmp\app.tar.gz")
+        try { $got = -join ([Security.Cryptography.SHA256]::Create().ComputeHash($stream) | ForEach-Object { $_.ToString("x2") }) } finally { $stream.Close() }
+        if ($got -ne $t.sha256) { Fail "the download is damaged (checksum mismatch); try again" }
+    }
     & $tar -xzf "$tmp\app.tar.gz" -C $tmp
     if ($LASTEXITCODE -or -not (Test-Path "$tmp\herdr-app\herdr-app.exe")) { Fail "the download holds no complete app" }
 
@@ -74,7 +104,7 @@ try {
     $uninstaller = Join-Path $dir "uninstall.ps1"
     if (Test-Path -LiteralPath $uninstaller) {
         $powershell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
-        & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $uninstaller -RegisterVersion $m.version
+        & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $uninstaller -RegisterVersion $version
         if ($LASTEXITCODE) {
             Write-Warning "Herdr was installed, but its Installed Apps entry could not be registered (exit $LASTEXITCODE)."
         }
@@ -83,7 +113,7 @@ try {
     # The raw user PATH, so %VARIABLES% in it stay unexpanded and keep their type.
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
     $raw = [string]$key.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-    $listed = $raw -split ";" | Where-Object { $_.Trim().TrimEnd("\") -ieq $dir.TrimEnd("\") }
+    $listed = $raw -split ";" | Where-Object { $_.Trim().TrimEnd("\\") -ieq $dir.TrimEnd("\\") }
     if (-not $listed) {
         $kind = if ($key.GetValueNames() -contains "Path") { $key.GetValueKind("Path") } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
         $key.SetValue("Path", $(if ($raw) { "$($raw.TrimEnd(';'));$dir" } else { $dir }), $kind)

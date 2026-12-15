@@ -48,6 +48,40 @@ try {
         Assert (-not (Get-ChildItem (Split-Path $destination) -Directory -Filter "herdr-app.install-*")) "Failed install left staging files"
     }
     Write-Host "Installer file replacement and rollback checks passed."
+
+    # distribution/install.ps1 maps the host's architecture to a release target.
+    # It runs inside `& { }`, so it cannot be dot-sourced; it is evaluated here
+    # in this process, where stubbing the architecture variables takes effect (a
+    # child process gets them from the OS, not from the parent's environment).
+    $installer = Get-Content -Raw (Join-Path $PSScriptRoot "..\distribution\install.ps1")
+    $releases = Join-Path $tmp "releases"
+    New-Item -ItemType Directory -Force (Join-Path $releases "app") | Out-Null
+    # No targets at all: the run must fail at target selection, before any download.
+    '{"version":"9.9.9","targets":{}}' | Set-Content (Join-Path $releases "app\latest.json")
+    $env:HERDR_RELEASES_URL = "file:///" + ($releases -replace '\\', '/')
+    $saved = @{ arch = $env:PROCESSOR_ARCHITECTURE; w6432 = $env:PROCESSOR_ARCHITEW6432 }
+    try {
+        $cases = @(
+            @{ why = "an Arm host picks the Arm build";             arch = "ARM64"; w6432 = $null;   want = "no build for windows-aarch64 yet" },
+            @{ why = "an x64-emulated shell on Arm still picks it"; arch = "AMD64"; w6432 = "ARM64"; want = "no build for windows-aarch64 yet" },
+            @{ why = "an x64 host keeps the x64 build";             arch = "AMD64"; w6432 = $null;   want = "no build for windows-x86_64 yet" },
+            @{ why = "an unknown architecture still fails";         arch = "ARM7";  w6432 = "ARM7";  want = "no build for ARM7 Windows yet" }
+        )
+        foreach ($case in $cases) {
+            $env:PROCESSOR_ARCHITECTURE = $case.arch
+            if ($case.w6432) { $env:PROCESSOR_ARCHITEW6432 = $case.w6432 }
+            else { Remove-Item Env:PROCESSOR_ARCHITEW6432 -ErrorAction SilentlyContinue }
+            $text = $null
+            try { Invoke-Expression $installer | Out-Null } catch { $text = $_.Exception.Message }
+            Assert ($null -ne $text -and $text.Contains($case.want)) ("Architecture mapping failed: $($case.why) (got: $text)")
+        }
+    } finally {
+        $env:PROCESSOR_ARCHITECTURE = $saved.arch
+        if ($saved.w6432) { $env:PROCESSOR_ARCHITEW6432 = $saved.w6432 } else { Remove-Item Env:PROCESSOR_ARCHITEW6432 -ErrorAction SilentlyContinue }
+        Remove-Item Env:HERDR_RELEASES_URL -ErrorAction SilentlyContinue
+    }
+    Write-Host "Installer architecture mapping checks passed."
+
 } finally {
     Remove-Item Function:Rename-Item -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $tmp -Recurse -Force
